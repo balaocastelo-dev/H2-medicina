@@ -8,6 +8,7 @@ import { audit } from '@/lib/audit';
 import { cpfSchema } from '@/lib/validators';
 import { onlyDigits } from '@/lib/format';
 import { type ActionResult, fail, ok, toFriendlyError } from '@/lib/action-result';
+import { instanteDoAgendamentoAvulso } from './horario-avulso';
 
 /**
  * Agendamento avulso de exames para funcionario de empresa contratante.
@@ -105,8 +106,9 @@ export async function agendarExamesAvulso(input: {
 
     const dados = parsed.data;
     const supabase = await createClient();
-    const quando = new Date(dados.scheduled_at);
-    if (Number.isNaN(quando.getTime())) return fail('Data e hora inválidas.');
+    // O texto do datetime-local nao traz fuso. Quem grava e o horario da clinica.
+    const quando = instanteDoAgendamentoAvulso(dados.scheduled_at);
+    if (!quando) return fail('Data e hora inválidas.');
 
     const criados: ResultadoAvulso['criados'] = [];
     const ignorados: ResultadoAvulso['ignorados'] = [];
@@ -190,7 +192,7 @@ export async function agendarExamesAvulso(input: {
           tenant_id: ctx.tenant.id,
           patient_id: patientId,
           company_id: dados.company_id,
-          scheduled_at: quando.toISOString(),
+          scheduled_at: quando,
           attendance_kind: dados.attendance_kind,
           priority: dados.priority,
           origin_kind: 'particular',
