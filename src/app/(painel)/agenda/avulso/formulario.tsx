@@ -167,6 +167,7 @@ export function FormularioAvulso({
     startTransition(async () => {
       const r = await agendarExamesAvulso({
         company_id: companyId,
+        // datetime-local, sem fuso: "2026-12-17T14:30". A action le como Sao Paulo.
         scheduled_at: quando,
         attendance_kind: tipo,
         priority: prioridade,
