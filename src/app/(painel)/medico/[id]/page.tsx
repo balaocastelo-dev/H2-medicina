@@ -9,21 +9,17 @@ import { umDo, type Embutido } from '@/lib/embed';
 import { ConsultationForm } from '@/modules/clinical/consultation-form';
 import { fichaDoExame, preenchidos } from '@/modules/clinical/fichas-de-exame';
 import { FichaDeExameForm } from '@/modules/clinical/ficha-de-exame';
-import { consultaSoConcluir, REGRAS, isOriginKind, temFichaNaConsulta } from '@/modules/queue/origin-kind';
+import {
+  consultaSoConcluir,
+  REGRAS,
+  isOriginKind,
+  temFichaNaConsulta,
+} from '@/modules/queue/origin-kind';
+import { TIPO_DE_ATENDIMENTO } from '@/modules/documents/secoes-da-ficha';
 import { ConcluirAtendimentoForm } from '@/modules/clinical/concluir-atendimento-form';
 import type { MedicalConsultation, Triage } from '@/types/entities';
 
 export const dynamic = 'force-dynamic';
-
-/** Rotulos do tipo de atendimento, como a clinica fala. */
-const TIPO_DE_ATENDIMENTO: Record<string, string> = {
-  admissional: 'Admissional',
-  periodico: 'Periódico',
-  demissional: 'Demissional',
-  mudanca_funcao: 'Mudança de função',
-  retorno_trabalho: 'Retorno ao trabalho',
-  consulta: 'Consulta',
-};
 
 interface AttendanceDetail {
   id: string;
@@ -130,7 +126,8 @@ export default async function MedicoAtendimentoPage({
   //  alterar, deve mostrar proximo ao nome, por exemplo 'izabella de
   //  oliveira - admissao', sendo uma informacao interna, nao deve aparecer
   //  nas senhas" — Isabella, 21/09.
-  const tipoDeAtendimento = TIPO_DE_ATENDIMENTO[umDo(data.appointments)?.attendance_kind ?? ''];
+  const tipoAgendado = umDo(data.appointments)?.attendance_kind ?? '';
+  const tipoDeAtendimento = TIPO_DE_ATENDIMENTO[tipoAgendado] ?? (tipoAgendado || undefined);
   const nomeDoProcedimento = data.procedure_code
     ? ((
         await supabase

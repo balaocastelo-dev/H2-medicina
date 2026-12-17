@@ -40,7 +40,11 @@ export const SISTEMAS_EXAME_FISICO: CampoFicha[] = [
   { chave: 'cardiovascular', rotulo: 'Aparelho cardiovascular', tipo: 'normal_alterado' },
   { chave: 'genitourinario', rotulo: 'Aparelho genitourinário', tipo: 'normal_alterado' },
   { chave: 'respiratorio', rotulo: 'Aparelho respiratório', tipo: 'normal_alterado' },
-  { chave: 'membros_superiores', rotulo: 'Braços, antebraços, mãos e punhos', tipo: 'normal_alterado' },
+  {
+    chave: 'membros_superiores',
+    rotulo: 'Braços, antebraços, mãos e punhos',
+    tipo: 'normal_alterado',
+  },
   { chave: 'cabeca_pescoco', rotulo: 'Cabeça e pescoço', tipo: 'normal_alterado' },
   { chave: 'coluna', rotulo: 'Coluna', tipo: 'normal_alterado' },
   { chave: 'membros_inferiores', rotulo: 'Membros inferiores', tipo: 'normal_alterado' },
@@ -225,6 +229,33 @@ export function respondidos(
   return bloco.campos
     .map((c) => ({ rotulo: c.rotulo, valor: (dados[c.chave] ?? '').trim() }))
     .filter((r) => r.valor !== '');
+}
+
+/** "exposicao_antiga" vira um rotulo legivel quando a chave nao tem pergunta atual. */
+export function rotuloDeChave(chave: string): string {
+  const texto = chave.replace(/[_-]+/g, ' ').trim();
+  if (!texto) return chave;
+  return texto.charAt(0).toUpperCase() + texto.slice(1);
+}
+
+/**
+ * O que o bloco tem para o papel, incluindo resposta gravada com chave que
+ * a ficha de hoje nao pergunta mais.
+ *
+ * `respondidos` so olha as perguntas atuais. Uma chave antiga — de uma
+ * versao anterior do formulario — ficava no jsonb e sumia da ficha e, no
+ * salvamento seguinte, do banco. Aqui ela continua saindo, com o nome da
+ * chave em vez do rotulo que nao existe mais.
+ */
+export function linhasDoBloco(
+  bloco: BlocoFicha,
+  respostas: RespostasBloco | null | undefined,
+): { rotulo: string; valor: string }[] {
+  const conhecidas = new Set(bloco.campos.map((c) => c.chave));
+  const extras = Object.entries(respostas ?? {})
+    .filter(([chave, valor]) => !conhecidas.has(chave) && String(valor ?? '').trim() !== '')
+    .map(([chave, valor]) => ({ rotulo: rotuloDeChave(chave), valor: String(valor).trim() }));
+  return [...respondidos(bloco, respostas), ...extras];
 }
 
 /** Sistemas marcados como alterados — o que o medico precisa detalhar. */
