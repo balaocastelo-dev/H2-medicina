@@ -103,9 +103,8 @@ export function ConsultationForm({
   const campo = (nome: keyof typeof campos) => ({
     name: String(nome),
     value: campos[nome] ?? '',
-    onChange: (
-      e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>,
-    ) => setCampos((atual) => ({ ...atual, [nome]: e.target.value })),
+    onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
+      setCampos((atual) => ({ ...atual, [nome]: e.target.value })),
   });
 
   const [aptoAltura, setAptoAltura] = useState(consultation?.apto_altura ?? false);
@@ -132,7 +131,7 @@ export function ConsultationForm({
       <CardHeader
         title="Consulta médica"
         description={
-          finished ? 'Consulta finalizada — alteracoes ficam registradas na auditoria' : undefined
+          finished ? 'Consulta finalizada — alterações ficam registradas na auditoria' : undefined
         }
       />
       <CardBody>
@@ -154,19 +153,19 @@ export function ConsultationForm({
                 Os cinco sairam da tela; as colunas ficam no banco, e o que
                 ja foi gravado nelas nao e apagado (campo que nao vem no
                 formulario nao e sobrescrito). */}
-            <Field label="Historia clínica">
+            <Field label="História clínica">
               <Textarea {...campo('clinical_history')} rows={2} />
             </Field>
             <Field label="Antecedentes familiares">
               <Textarea {...campo('family_history')} rows={2} />
             </Field>
-            <Field label="Diagnostico">
+            <Field label="Diagnóstico">
               <Textarea {...campo('diagnosis')} rows={2} />
             </Field>
             <Field label="Conduta">
               <Textarea {...campo('conduct')} rows={2} />
             </Field>
-            <Field label="Recomendacoes">
+            <Field label="Recomendações">
               <Textarea {...campo('recommendations')} rows={2} />
             </Field>
           </div>
@@ -227,6 +226,14 @@ export function ConsultationForm({
             <Field label="Aptidões específicas" hint="Saem marcadas no parecer do A.S.O.">
               <div className="space-y-2 pt-1">
                 <label className="flex items-start gap-2 text-sm">
+                  {/*
+                    Caixa desmarcada nao vai no FormData. Sem o oculto, o
+                    servidor nao distingue "o medico desmarcou" de "este
+                    envio nao trouxe o campo" — e os dois casos viravam
+                    false, apagando um "apto para altura" ja gravado quando
+                    o salvamento era parcial.
+                  */}
+                  <input type="hidden" name="apto_altura" value="off" />
                   <input
                     type="checkbox"
                     name="apto_altura"
@@ -241,6 +248,7 @@ export function ConsultationForm({
                   </span>
                 </label>
                 <label className="flex items-start gap-2 text-sm">
+                  <input type="hidden" name="apto_eletricidade" value="off" />
                   <input
                     type="checkbox"
                     name="apto_eletricidade"
@@ -256,7 +264,7 @@ export function ConsultationForm({
                 </label>
               </div>
             </Field>
-            <Field label="Restricoes">
+            <Field label="Restrições">
               <Input {...campo('restrictions')} />
             </Field>
           </div>
@@ -268,7 +276,7 @@ export function ConsultationForm({
             ao lado do nome do paciente, como informacao.
           */}
 
-          <Field label="Observacoes">
+          <Field label="Observações">
             <Textarea {...campo('observations')} rows={2} />
           </Field>
 
@@ -296,9 +304,7 @@ export function ConsultationForm({
             acontecia na parte visivel da tela. Ele clicava de novo — e cada
             clique e uma tentativa de assinar A.S.O.
           */}
-          {state && !state.ok && (
-            <Alert variant="error">{state.error}</Alert>
-          )}
+          {state && !state.ok && <Alert variant="error">{state.error}</Alert>}
 
           <div className="flex gap-2">
             {/*

@@ -6,8 +6,8 @@ import { createClient } from '@/lib/supabase/server';
 import { assertPermission } from '@/lib/auth';
 import { audit, auditClinicalAccess } from '@/lib/audit';
 import { liberarSala } from '@/modules/queue/consultorio-actions';
-import { consultationSchema, triageSchema } from '@/lib/validators';
-import { lerBlocos } from './ficha-estrutura';
+import { triageSchema } from '@/lib/validators';
+import { montarGravacaoDaConsulta } from './gravacao-da-consulta';
 import { gerarAso } from '@/modules/documents/aso';
 import { generateAttendanceDocument } from '@/modules/documents/actions';
 import { lancarRepasse } from '@/modules/finance/repasse-actions';
@@ -100,8 +100,7 @@ async function encaminharDepoisDaTriagem(
   // caminho -- o de quem passa PELA TRIAGEM -- continuava com a regra
   // antiga, e o SISPER passa pela triagem.
   const origem = atendimento?.origin_kind ?? 'particular';
-  const procedenciaVaiAoMedico =
-    isOriginKind(origem) && REGRAS[origem].afterTriage === 'medico';
+  const procedenciaVaiAoMedico = isOriginKind(origem) && REGRAS[origem].afterTriage === 'medico';
 
   const etapa = naFila
     ? 'aguardando_exames'
@@ -221,26 +220,14 @@ export async function saveTriage(_prev: unknown, formData: FormData): Promise<Ac
 export async function saveConsultation(_prev: unknown, formData: FormData): Promise<ActionResult> {
   try {
     const ctx = await assertPermission('medico.atender');
-    const raw = Object.fromEntries(formData.entries());
-    const parsed = consultationSchema.safeParse({
-      ...raw,
-      verdict: raw.verdict || null,
-      valid_until: raw.valid_until || null,
-      // Caixa desmarcada nao chega no FormData: ausencia significa "nao".
-      apto_altura: raw.apto_altura === 'on' || raw.apto_altura === 'true',
-      apto_eletricidade: raw.apto_eletricidade === 'on' || raw.apto_eletricidade === 'true',
-    });
-    if (!parsed.success) {
-      return fail('Verifique os campos da consulta.', z.flattenError(parsed.error).fieldErrors);
-    }
-
     const supabase = await createClient();
     const finish = formData.get('finalizar') === 'sim';
+    const attendanceId = String(formData.get('attendance_id') ?? '');
 
     const { data: attendance } = await supabase
       .from('attendances')
       .select('id, patient_id, current_room_id, procedure_code, origin_kind')
-      .eq('id', parsed.data.attendance_id)
+      .eq('id', attendanceId)
       .eq('tenant_id', ctx.tenant.id)
       .maybeSingle<{
         id: string;
@@ -263,18 +250,33 @@ export async function saveConsultation(_prev: unknown, formData: FormData): Prom
     // proximo nunca voltaria naquele consultorio.
     const salaDaConsulta = attendance.current_room_id;
 
-    if (finish && !parsed.data.verdict && !soConcluir) {
-      return fail('Informe a conclusão de aptidão antes de finalizar.');
+    // A leitura vem ANTES de montar o que sera gravado: o merge dos blocos
+    // precisa do jsonb que ja esta no banco para nao apagar chave antiga.
+    const { data: existing, error: erroLeitura } = await supabase
+      .from('medical_consultations')
+      .select(
+        'id, verdict, antecedentes_profissionais, antecedentes_pessoais, estilo_vida, exame_fisico, psicossocial',
+      )
+      .eq('attendance_id', attendanceId)
+      .maybeSingle<{
+        id: string;
+        verdict: string | null;
+        antecedentes_profissionais: Record<string, string> | null;
+        antecedentes_pessoais: Record<string, string> | null;
+        estilo_vida: Record<string, string> | null;
+        exame_fisico: Record<string, string> | null;
+        psicossocial: Record<string, string> | null;
+      }>();
+    if (erroLeitura) return fail(toFriendlyError(erroLeitura));
+
+    const montado = montarGravacaoDaConsulta(formData, existing);
+    if (!montado.ok) {
+      return fail('Verifique os campos da consulta.', montado.fieldErrors);
     }
 
-    const { data: existing } = await supabase
-      .from('medical_consultations')
-      .select('id')
-      .eq('attendance_id', parsed.data.attendance_id)
-      .maybeSingle<{ id: string }>();
-
-    // Blocos de selecao da ficha clinica, remontados em jsonb.
-    const blocos = lerBlocos(formData);
+    if (finish && !montado.verdict && !soConcluir) {
+      return fail('Informe a conclusão de aptidão antes de finalizar.');
+    }
 
     const agoraConsulta = new Date().toISOString();
 
@@ -282,10 +284,12 @@ export async function saveConsultation(_prev: unknown, formData: FormData): Prom
     // zerados a cada gravacao: o medico que assinasse a consulta e depois
     // corrigisse uma observacao desfazia a propria assinatura, e o paciente
     // voltava a ficar parado em "aguardando documentos".
+    //
+    // O payload nao espalha o schema inteiro. Coluna que este envio nao
+    // trouxe fica de fora: o update substituiria o historico ja gravado
+    // por null.
     const payload = {
-      ...parsed.data,
-      ...blocos,
-      alteracoes_exame_fisico: (formData.get('alteracoes_exame_fisico') as string) || null,
+      ...montado.colunas,
       tenant_id: ctx.tenant.id,
       patient_id: attendance.patient_id,
       doctor_id: ctx.userId,
@@ -326,7 +330,7 @@ export async function saveConsultation(_prev: unknown, formData: FormData): Prom
           current_room_id: null,
           updated_by: ctx.userId,
         })
-        .eq('id', parsed.data.attendance_id)
+        .eq('id', attendanceId)
         .eq('tenant_id', ctx.tenant.id);
       if (erroEtapa) {
         return fail(
@@ -347,7 +351,7 @@ export async function saveConsultation(_prev: unknown, formData: FormData): Prom
     if (finish && !soConcluir) {
       // Assina quem esta logado. A escolha saiu da tela em 22/09 — ninguem
       // assina documento medico no lugar de outro.
-      const aso = await gerarAso(ctx, parsed.data.attendance_id, ctx.userId);
+      const aso = await gerarAso(ctx, attendanceId, ctx.userId);
       avisoAso = aso.ok ? ' O A.S.O. foi gerado.' : ` (${aso.error})`;
 
       // A ficha clinica tambem sai aqui, pelo mesmo motivo do A.S.O.
@@ -357,14 +361,22 @@ export async function saveConsultation(_prev: unknown, formData: FormData): Prom
       // atendimento costuma ser a recepcao, que nao tem -- se a ficha
       // esperasse o kit de saida, sairia em branco (era o que acontecia) ou
       // nao sairia. Emitindo agora, o kit apenas a encontra pronta.
-      const ficha = await generateAttendanceDocument(
-        parsed.data.attendance_id,
-        'ficha_clinica',
-      );
+      const ficha = await generateAttendanceDocument(attendanceId, 'ficha_clinica');
       // Recusa por regra -- pericia, SISPER, empresa que so recebe A.S.O. --
       // nao e falha e nao vira aviso na tela do medico.
       if (!ficha.ok && !/não gera ficha|apenas o A\.S\.O\./i.test(ficha.error ?? '')) {
         avisoAso += ` (ficha clínica: ${ficha.error})`;
+      }
+
+      // O questionario psicossocial tem documento proprio desde 23/09 e nao
+      // entra na ficha. Quem encerra o atendimento e a recepcao, que nao le
+      // a consulta: se o documento esperasse o kit, as respostas ficavam
+      // so no banco. Emite agora, junto com a ficha, quando houver resposta.
+      const respostasPsico = (montado.colunas.psicossocial ?? {}) as Record<string, string>;
+      const temPsico = Object.values(respostasPsico).some((v) => String(v ?? '').trim() !== '');
+      if (temPsico) {
+        const psico = await generateAttendanceDocument(attendanceId, 'avaliacao_psicossocial');
+        if (!psico.ok) avisoAso += ` (avaliação psicossocial: ${psico.error})`;
       }
     }
 
@@ -378,13 +390,13 @@ export async function saveConsultation(_prev: unknown, formData: FormData): Prom
     // era lancado. A falha nao desfaz a consulta -- ela foi assinada de
     // verdade --, mas aparece no aviso, para alguem lancar o repasse a mao.
     if (finish) {
-      const repasse = await lancarRepasse(ctx, parsed.data.attendance_id, attendance.procedure_code);
+      const repasse = await lancarRepasse(ctx, attendanceId, attendance.procedure_code);
       if (!repasse.ok) {
         avisoAso += ` (o repasse do médico não foi lançado: ${repasse.error})`;
       }
     }
 
-    await sincronizarAgendamento(ctx.tenant.id, parsed.data.attendance_id);
+    await sincronizarAgendamento(ctx.tenant.id, attendanceId);
 
     await auditClinicalAccess(ctx, attendance.patient_id, 'consulta', existing?.id);
     await audit(ctx, {
@@ -393,7 +405,7 @@ export async function saveConsultation(_prev: unknown, formData: FormData): Prom
       entityId: existing?.id,
       patientId: attendance.patient_id,
       description: finish
-        ? `Consulta finalizada (${parsed.data.verdict ?? 'atendimento concluído'})`
+        ? `Consulta finalizada (${montado.verdict ?? 'atendimento concluído'})`
         : 'Consulta em andamento',
     });
 

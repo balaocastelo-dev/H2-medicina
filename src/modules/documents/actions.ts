@@ -27,18 +27,18 @@ import { fichaDoExame } from '@/modules/clinical/fichas-de-exame';
 import { umDo, type Embutido } from '@/lib/embed';
 import { ehDocumentoClinico, pacientePodeVer } from './visivel-ao-paciente';
 import type { SessionContext } from '@/lib/auth';
+import { BLOCO_PSICOSSOCIAL, linhasDoBloco } from '@/modules/clinical/ficha-estrutura';
 import {
-  BLOCO_PSICOSSOCIAL,
-  BLOCOS_FICHA,
-  respondidos,
-  sistemasAlterados,
-} from '@/modules/clinical/ficha-estrutura';
+  rotuloDoTipoDeExame,
+  secoesDaFichaClinica,
+  type ConsultaParaFicha,
+  type ExameParaFicha,
+} from './secoes-da-ficha';
 import { type ActionResult, fail, ok, toFriendlyError } from '@/lib/action-result';
 import { urlDeVerificacao } from './verificacao';
 import { publicEnv } from '@/lib/env';
 import { carregarSignatario, gerarAso } from './aso';
 import type { DocumentKind } from '@/types/entities';
-
 
 interface AttendanceForDocument {
   id: string;
@@ -65,20 +65,16 @@ interface AttendanceForDocument {
   } | null;
   appointments: Embutido<{ attendance_kind: string }>;
   triages: Embutido<Record<string, unknown>>;
-  patient_exams: { status: string; exam_types: { name: string } | null }[];
+  patient_exams: ({ status: string; exam_types: { name: string } | null } & ExameParaFicha)[];
   // Uma por atendimento: o PostgREST entrega como objeto, nao como lista.
-  medical_consultations: Embutido<{
-    doctor_id: string | null;
-    verdict: string | null;
-    valid_until: string | null;
-    conclusion: string | null;
-    antecedentes_profissionais: Record<string, string> | null;
-    antecedentes_pessoais: Record<string, string> | null;
-    estilo_vida: Record<string, string> | null;
-    exame_fisico: Record<string, string> | null;
-    psicossocial: Record<string, string> | null;
-    alteracoes_exame_fisico: string | null;
-  }>;
+  // `*` de proposito: uma lista de colunas ja deixou a historia clinica
+  // de fora da ficha, gravada no banco e invisivel no papel.
+  medical_consultations: Embutido<
+    ConsultaParaFicha & {
+      doctor_id: string | null;
+      psicossocial: Record<string, string> | null;
+    }
+  >;
 }
 
 interface PagamentoDoAtendimento {
@@ -105,7 +101,7 @@ export async function generateAttendanceDocument(
     const { data: attendance } = await supabase
       .from('attendances')
       .select(
-        'id, checkin_at, finished_at, exit_at, patient_id, origin_kind, procedure_code, patients(full_name, cpf, birth_date, gender, job_title, department, admission_date), companies(trade_name, legal_name, document, emite_ficha_clinica), appointments(attendance_kind), triages(*), patient_exams(status, exam_types(name)), medical_consultations(doctor_id, verdict, valid_until, conclusion, antecedentes_profissionais, antecedentes_pessoais, estilo_vida, exame_fisico, psicossocial, alteracoes_exame_fisico)',
+        'id, checkin_at, finished_at, exit_at, patient_id, origin_kind, procedure_code, patients(full_name, cpf, birth_date, gender, job_title, department, admission_date), companies(trade_name, legal_name, document, emite_ficha_clinica), appointments(attendance_kind), triages(*), patient_exams(status, not_performed_reason, exam_types(name, code), exam_results(conclusion, is_altered, values)), medical_consultations(*)',
       )
       .eq('id', attendanceId)
       .eq('tenant_id', ctx.tenant.id)
@@ -196,9 +192,7 @@ export async function generateAttendanceDocument(
               },
               {
                 label: 'Tipo de exame',
-                value:
-                  TIPO_DE_ATENDIMENTO[umDo(attendance.appointments)?.attendance_kind ?? ''] ??
-                  'Ocupacional',
+                value: rotuloDoTipoDeExame(umDo(attendance.appointments)?.attendance_kind),
               },
             ]
           : []),
@@ -296,26 +290,24 @@ export async function generateAttendanceDocument(
 
     const consultation = umDo(attendance.medical_consultations);
 
-    // Resultados da triagem na ficha clinica: pressao, peso, altura e o que
-    // mais foi medido na entrada. Faziam parte do modelo em papel e nao
-    // saiam em lugar nenhum.
+    // Ficha clinica: triagem, relato, blocos, exames complementares e parecer.
+    // Tudo o que o medico preencheu tem de estar no papel. A montagem e uma
+    // funcao pura para o teste poder conferir campo por campo.
     if (kind === 'ficha_clinica') {
-      const triagem = umDo(attendance.triages);
-      const medidas = triagem ? medidasDaTriagem(triagem) : [];
-      sections.push({
-        title: 'Triagem',
-        lines:
-          medidas.length > 0
-            ? medidas
-            : [{ label: 'Situação', value: 'sem triagem registrada neste atendimento' }],
-      });
+      sections.push(
+        ...secoesDaFichaClinica({
+          consulta: consultation,
+          triagem: umDo(attendance.triages) ?? null,
+          exames: attendance.patient_exams,
+        }),
+      );
     }
 
-    // A avaliacao psicossocial saiu daqui em 23/09: "a avaliacao
+    // A avaliacao psicossocial saiu da ficha em 23/09: "a avaliacao
     // psicossocial que saiu nela, nao deve estar junto, precisa sair em uma
-    // ficha separada". Ela tem documento proprio agora.
+    // ficha separada". Ela tem documento proprio.
     if (kind === 'avaliacao_psicossocial' && consultation) {
-      const respostas = respondidos(
+      const respostas = linhasDoBloco(
         BLOCO_PSICOSSOCIAL,
         consultation.psicossocial as Record<string, string> | null,
       );
@@ -326,35 +318,6 @@ export async function generateAttendanceDocument(
             ? respostas.map((r) => ({ label: r.rotulo, value: r.valor }))
             : [{ label: 'Situação', value: 'sem respostas registradas' }],
       });
-    }
-
-    // Ficha clinica: o que o medico marcou na consulta.
-    // "opc de imprimir a ficha com os dados que o medico preencheu"
-    if (kind === 'ficha_clinica' && consultation) {
-      for (const bloco of BLOCOS_FICHA) {
-        const respostas = respondidos(
-          bloco,
-          consultation[bloco.chave] as Record<string, string> | null,
-        );
-        if (respostas.length === 0) continue;
-        sections.push({
-          title: bloco.titulo,
-          lines: respostas.map((r) => ({ label: r.rotulo, value: r.valor })),
-        });
-      }
-
-      const alterados = sistemasAlterados(
-        consultation.exame_fisico as Record<string, string> | null,
-      );
-      if (alterados.length > 0 || consultation.alteracoes_exame_fisico) {
-        sections.push({
-          title: 'Alterações do exame físico',
-          lines: [
-            { label: 'Sistemas alterados', value: alterados.join(', ') || 'nenhum' },
-            { label: 'Descrição', value: consultation.alteracoes_exame_fisico ?? '—' },
-          ],
-        });
-      }
     }
 
     if (consultation && (kind === 'documento_final' || kind === 'resumo_atendimento')) {
@@ -536,8 +499,7 @@ export async function emitirDocumentosDeSaida(
     const { data: temParecerRpc } = await supabase.rpc('atendimento_tem_parecer', {
       p_attendance: attendanceId,
     });
-    const temParecer =
-      Boolean(temParecerRpc) || Boolean(umDo(at.medical_consultations)?.verdict);
+    const temParecer = Boolean(temParecerRpc) || Boolean(umDo(at.medical_consultations)?.verdict);
 
     const kinds: { kind: DocumentKind; nome: string }[] = [
       { kind: 'comprovante_comparecimento', nome: 'comprovante de comparecimento' },
@@ -611,7 +573,9 @@ export async function emitirDocumentosDeSaida(
       // e foi embora nao passou por medico nenhum.
       naoSeAplica.push('ficha clínica (o paciente não passou por consulta médica)');
     } else if (!regraDaFicha.emite) {
-      naoSeAplica.push(`ficha clínica (${regraDaFicha.motivo ?? 'não se aplica a este atendimento'})`);
+      naoSeAplica.push(
+        `ficha clínica (${regraDaFicha.motivo ?? 'não se aplica a este atendimento'})`,
+      );
     } else if (!podeLerOClinico) {
       falhas.push(
         'ficha clínica (é montada a partir da triagem e da consulta, que só o médico enxerga — ' +
@@ -836,8 +800,7 @@ export async function getDocumentUrl(
       });
     }
 
-    const caminhoDocx =
-      typeof doc.payload?.docx_path === 'string' ? doc.payload.docx_path : null;
+    const caminhoDocx = typeof doc.payload?.docx_path === 'string' ? doc.payload.docx_path : null;
     if (formato === 'docx' && !caminhoDocx) {
       return fail('Este documento não tem versão em Word.');
     }
@@ -858,61 +821,6 @@ export async function getDocumentUrl(
   } catch (error) {
     return fail(toFriendlyError(error));
   }
-}
-
-/** Rotulos do tipo de atendimento, como a clinica fala. */
-const TIPO_DE_ATENDIMENTO: Record<string, string> = {
-  admissional: 'Admissional',
-  periodico: 'Periódico',
-  demissional: 'Demissional',
-  mudanca_funcao: 'Mudança de função',
-  retorno_trabalho: 'Retorno ao trabalho',
-  consulta: 'Consulta',
-};
-
-/**
- * O que a triagem mediu, em linhas prontas para o documento.
- *
- * So sai o que foi preenchido: ficha com dez linhas de "—" nao informa
- * nada e ocupa a folha que a clinica quer enxuta.
- */
-function medidasDaTriagem(t: Record<string, unknown>): { label: string; value: string }[] {
-  const texto = (chave: string) => {
-    const v = t[chave];
-    return v === null || v === undefined || v === '' ? null : String(v);
-  };
-  const linhas: { label: string; value: string }[] = [];
-  const por = (label: string, valor: string | null, unidade = '') => {
-    if (valor) linhas.push({ label, value: `${valor}${unidade}` });
-  };
-
-  const sis = texto('blood_pressure_systolic');
-  const dia = texto('blood_pressure_diastolic');
-  if (sis || dia) por('Pressão arterial', `${sis ?? '—'}/${dia ?? '—'}`, ' mmHg');
-
-  por('Peso', texto('weight_kg'), ' kg');
-  por('Altura', texto('height_cm'), ' cm');
-  por('IMC', texto('bmi'));
-  por('Frequência cardíaca', texto('heart_rate'), ' bpm');
-  por('Frequência respiratória', texto('respiratory_rate'), ' irpm');
-  por('Saturação', texto('oxygen_saturation'), '%');
-  por('Temperatura', texto('temperature_c'), ' °C');
-  por('Glicemia', texto('glucose'), ' mg/dL');
-  por('Acuidade O.D.', texto('acuidade_od'));
-  por('Acuidade O.E.', texto('acuidade_oe'));
-
-  if (t.diabetes !== null && t.diabetes !== undefined) {
-    linhas.push({ label: 'Diabetes', value: t.diabetes ? 'sim' : 'não' });
-  }
-  if (t.hipertenso !== null && t.hipertenso !== undefined) {
-    linhas.push({ label: 'Hipertenso', value: t.hipertenso ? 'sim' : 'não' });
-  }
-
-  por('Alertas', texto('alerts'));
-  por('Restrições', texto('restrictions'));
-  por('Observações', texto('observations'));
-
-  return linhas;
 }
 
 /** Dados da clinica usados no comprovante, vindos das configuracoes. */
